@@ -22,6 +22,16 @@
 // blocked only by a pending or just-placed sell, and a confirmation add
 // only by a pending or just-placed buy, so an in-flight order on the
 // other side never stalls an exit or an add for a whole latency window.
+//
+// Improvement pass (11 Dec 2026): two runner-capture refinements, gated
+// on dev walk-forward and fresh held-out windows. Confirmation adds may
+// stack two deep while a trade's liquidation gain is at least the boost
+// threshold, so a proven runner reaches its boosted stake goal roughly
+// twice as fast; below that gain the one-pending-buy discipline stands,
+// because stacking into unconfirmed trades builds losers as fast as
+// winners. The first profit rung banks 90% of the position and leaves a
+// 10% tail riding under a wider 10% trail with the breakeven exit, so a
+// runner that keeps running after the bank still pays a little more.
 
 import type { Batch, Bot, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
@@ -105,6 +115,11 @@ export interface Params {
   heatWarm: number;
   // Liquidation model.
   curveFeeRate: number;
+  // Runner-capture refinements (improvement pass, 11 Dec 2026).
+  addStack: number;
+  stackMinGain: number;
+  rung1Share: number;
+  tailTrail: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -117,7 +132,7 @@ export const DEFAULT_PARAMS: Params = {
   trancheBase: 0.1,
   trancheStrong: 0.2,
   strongFlow: 1.0,
-  stakeGoal: 2.5,
+  stakeGoal: 2.8,
   boostMult: 1.8,
   boostGain: 0.3,
   exposureCap: 8.5,
@@ -173,6 +188,10 @@ export const DEFAULT_PARAMS: Params = {
   heatCold: 0.05,
   heatWarm: 0.1,
   curveFeeRate: 0.0125,
+  addStack: 2,
+  stackMinGain: 0.3,
+  rung1Share: 0.9,
+  tailTrail: 0.1,
 };
 
 function validateParams(p: Params): void {
@@ -347,6 +366,12 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
       }
       const placedSells = new Set<string>();
       const placedBuys = new Set<string>();
+      const pendingBuyCount = new Map<string, number>();
+      for (const pend of state.pending.values()) {
+        if (pend.order.side === 'buy') {
+          pendingBuyCount.set(pend.order.mint, (pendingBuyCount.get(pend.order.mint) ?? 0) + 1);
+        }
+      }
       const hasPending = (mint: string): boolean => pendingMints.has(mint) || placed.has(mint);
       const hasPendingSell = (mint: string): boolean => pendingSellMints.has(mint) || placedSells.has(mint);
       const hasPendingBuy = (mint: string): boolean => pendingBuyMints.has(mint) || placedBuys.has(mint);
@@ -523,7 +548,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
         const c = coins.get(mint);
 
         const trailArmed = t.peakValue >= cost * (1 + p.trailArm);
-        const trailHit = trailArmed && value < t.peakValue * (1 - p.trailGiveback);
+        const giveback = t.rung1Done ? p.tailTrail : p.trailGiveback;
+        const trailHit = trailArmed && value < t.peakValue * (1 - giveback);
         const fade = c !== undefined && netFlow(c, p.flowSpan, now) < p.fadeFlow && gain < p.softGainCeil;
         const creatorExit = dumpedNow.has(mint) && gain < p.softGainCeil;
         const softCut = trailHit || fade || creatorExit;
@@ -541,7 +567,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
         if (t.rung1Done && !t.rung2Done && gain >= p.rung2Gain) {
           if (sellShare(mint, p.rung2Share, p.sellSlippageBps)) t.rung2Done = true;
         } else if (!t.rung1Done && gain >= p.rung1Gain) {
-          if (sellShare(mint, 1, p.sellSlippageBps)) {
+          if (sellShare(mint, p.rung1Share, p.sellSlippageBps)) {
             t.rung1Done = true;
             bankedRunner.add(mint);
           }
@@ -637,10 +663,13 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
         if (orders.length >= orderCap) break;
         if (!t.confirmed || t.closing) continue;
         const pos = state.positions.get(mint);
-        if (pos === undefined || hasPendingBuy(mint)) continue;
+        if (pos === undefined) continue;
         const cost = Number(pos.cost_lamports) / LAMPORTS;
         if (cost <= 0) continue;
         const gain = t.markValue / cost - 1;
+        const pendingBuys = (pendingBuyCount.get(mint) ?? 0) + (placedBuys.has(mint) ? 1 : 0);
+        const stackCap = gain >= p.stackMinGain ? p.addStack : 1;
+        if (pendingBuys >= stackCap) continue;
         const goal = (gain >= p.boostGain ? p.stakeGoal * p.boostMult : p.stakeGoal) * scale;
         let desired = 0;
         if (t.addRung === 0) {
