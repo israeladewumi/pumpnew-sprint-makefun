@@ -12,6 +12,16 @@
 // score descending then mint ascending, and every map is walked in
 // insertion order. No clocks, no randomness, no environment reads: the
 // same batch stream always produces the same orders, byte for byte.
+//
+// Marks discipline: liquidation value and the per-mint buy cap key off
+// this batch's marks (the harness's own post-impact reserves for held and
+// pending mints) whenever a mark exists, falling back to the curve
+// snapshot otherwise. The marks already carry the bot's own earlier
+// fills, so sizing and exit gains are judged on reserves the next fill
+// will actually face. Pending-order blocking is side-aware: a sell is
+// blocked only by a pending or just-placed sell, and a confirmation add
+// only by a pending or just-placed buy, so an in-flight order on the
+// other side never stalls an exit or an add for a whole latency window.
 
 import type { Batch, Bot, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
@@ -328,21 +338,45 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
       const orders: OrderInput[] = [];
       const placed = new Set<string>();
       const pendingMints = new Set<string>();
-      for (const pend of state.pending.values()) pendingMints.add(pend.order.mint);
+      const pendingSellMints = new Set<string>();
+      const pendingBuyMints = new Set<string>();
+      for (const pend of state.pending.values()) {
+        pendingMints.add(pend.order.mint);
+        if (pend.order.side === 'sell') pendingSellMints.add(pend.order.mint);
+        else pendingBuyMints.add(pend.order.mint);
+      }
+      const placedSells = new Set<string>();
+      const placedBuys = new Set<string>();
       const hasPending = (mint: string): boolean => pendingMints.has(mint) || placed.has(mint);
+      const hasPendingSell = (mint: string): boolean => pendingSellMints.has(mint) || placedSells.has(mint);
+      const hasPendingBuy = (mint: string): boolean => pendingBuyMints.has(mint) || placedBuys.has(mint);
 
       const txFee = Number(state.txFeeLamports()) / LAMPORTS;
       let freeCash = Number(state.freeCashLamports()) / LAMPORTS;
       const orderCap = state.hello.caps.max_orders_per_batch;
       let slotsFree = state.hello.caps.max_open_positions - state.committedPositionCount();
 
+      const markByMint = new Map<string, { vt: number; vq: number; real: number }>();
+      for (const mk of batch.marks) {
+        markByMint.set(mk.mint, {
+          vt: Number(mk.virtual_token_reserves),
+          vq: Number(mk.virtual_quote_reserves),
+          real: Number(mk.real_quote_reserves),
+        });
+      }
+      const maxBuyOf = (mint: string): number => {
+        const mk = markByMint.get(mint);
+        if (mk !== undefined) return (mk.real / LAMPORTS) * (state.hello.caps.max_order_bps_of_real_reserve / 10000);
+        return Number(state.maxBuyLamports(mint)) / LAMPORTS;
+      };
       const liquidation = (mint: string): number => {
         const curve = state.curves.get(mint);
         const pos = state.positions.get(mint);
         if (curve === undefined || pos === undefined) return 0;
-        const vt = Number(curve.virtual_token_reserves);
-        const vq = Number(curve.virtual_quote_reserves);
-        const real = Number(curve.real_quote_reserves);
+        const mk = markByMint.get(mint);
+        const vt = mk !== undefined ? mk.vt : Number(curve.virtual_token_reserves);
+        const vq = mk !== undefined ? mk.vq : Number(curve.virtual_quote_reserves);
+        const real = mk !== undefined ? mk.real : Number(curve.real_quote_reserves);
         const tokens = Number(pos.token_amount);
         if (vt <= 0 || tokens <= 0) return 0;
         const gross = (vq * tokens) / (vt + tokens);
@@ -362,13 +396,14 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
 
       const sellShare = (mint: string, share: number, bps: number): boolean => {
         if (orders.length >= orderCap) return false;
-        if (hasPending(mint)) return false;
+        if (hasPendingSell(mint)) return false;
         const pos = state.positions.get(mint);
         if (pos === undefined) return false;
         const tokens = (pos.token_amount * BigInt(Math.round(share * 1000))) / 1000n;
         if (tokens <= 0n) return false;
         orders.push({ side: 'sell', mint, token_amount: tokens, max_slippage_bps: bps });
         placed.add(mint);
+        placedSells.add(mint);
         freeCash -= txFee;
         return true;
       };
@@ -381,6 +416,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
           max_slippage_bps: bps,
         });
         placed.add(mint);
+        placedBuys.add(mint);
         freeCash -= amount + txFee;
       };
 
@@ -571,7 +607,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
 
         for (const cand of candidates) {
           if (orders.length >= orderCap || slotsFree <= 0) break;
-          const maxBuy = Number(state.maxBuyLamports(cand.mint)) / LAMPORTS;
+          const maxBuy = maxBuyOf(cand.mint);
           const amount = Math.min(
             maxBuy * p.maxBuyUse,
             cand.tranche * scale,
@@ -601,7 +637,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
         if (orders.length >= orderCap) break;
         if (!t.confirmed || t.closing) continue;
         const pos = state.positions.get(mint);
-        if (pos === undefined || hasPending(mint)) continue;
+        if (pos === undefined || hasPendingBuy(mint)) continue;
         const cost = Number(pos.cost_lamports) / LAMPORTS;
         if (cost <= 0) continue;
         const gain = t.markValue / cost - 1;
@@ -616,7 +652,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
           const c = coins.get(mint);
           if (c !== undefined && netFlow(c, p.flowSpan, now) >= p.fadeFlow) desired = goal - t.spent;
         }
-        const maxBuy = Number(state.maxBuyLamports(mint)) / LAMPORTS;
+        const maxBuy = maxBuyOf(mint);
         const amount = Math.min(
           maxBuy * p.maxBuyUse,
           desired * scale,
